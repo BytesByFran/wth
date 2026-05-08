@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -33,9 +33,10 @@ var conditionIcons = map[string]string{
 }
 
 var apiKey = os.Getenv("OPENWEATHERMAP_API_KEY")
+var httpClient = &http.Client{Timeout: 10 * time.Second}
 
-const geocodingURL = "http://api.openweathermap.org/geo/1.0/direct?q=%s&limit=5&appid=%s"
-const weatherURL = "http://api.openweathermap.org/data/2.5/weather?lat=%f&lon=%f&appid=%s&units=metric"
+const geocodingURL = "https://api.openweathermap.org/geo/1.0/direct?q=%s&limit=5&appid=%s"
+const weatherURL = "https://api.openweathermap.org/data/2.5/weather?lat=%f&lon=%f&appid=%s&units=metric"
 
 var configFilePath string
 
@@ -68,15 +69,25 @@ type Weather struct {
 	Weather []WeatherConditions `json:"weather"`
 }
 
+type indexedWeather struct {
+	idx     int
+	weather Weather
+}
+
+type geocodingResult struct {
+	geocoding Geocoding
+	err       error
+}
+
 func initConfig() error {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return errors.New("Error getting home directory: " + err.Error())
+		return fmt.Errorf("getting home directory: %w", err)
 	}
 
 	configDir := filepath.Join(home, ".config", "wth")
 	if err = os.MkdirAll(configDir, 0755); err != nil {
-		return errors.New("Error creating config directory: " + err.Error())
+		return fmt.Errorf("creating config directory: %w", err)
 	}
 
 	configFilePath = filepath.Join(configDir, "cities.json")
@@ -84,6 +95,11 @@ func initConfig() error {
 }
 
 func main() {
+	if apiKey == "" {
+		fmt.Fprintln(os.Stderr, "Error: OPENWEATHERMAP_API_KEY environment variable not set")
+		return
+	}
+
 	if err := initConfig(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return
@@ -92,21 +108,32 @@ func main() {
 	args := os.Args[1:]
 	if len(args) == 0 {
 		cities := getCities()
-		if cities == nil {
+		if len(cities) == 0 {
 			fmt.Fprintln(os.Stderr, "Error: No cities found in the configuration file")
 			fmt.Fprintln(os.Stderr, "Use 'wth add <city1,city2,...> [countryISO]' to add cities to the list")
 			return
 		}
 
-		var c chan Weather = make(chan Weather, len(cities))
-		for _, city := range cities {
-			go getWeather(city, c)
+		results := make([]Weather, len(cities))
+		c := make(chan indexedWeather, len(cities))
+		for i, city := range cities {
+			go func(i int, city Geocoding) {
+				w, err := getWeatherData(city)
+				if err != nil {
+					fmt.Printf("Error getting weather data for city '%s': %s\n", city.Name, err)
+				}
+				c <- indexedWeather{i, w}
+			}(i, city)
 		}
 		for range len(cities) {
-			weather := <-c
-			showWeather(weather)
+			iw := <-c
+			results[iw.idx] = iw.weather
 		}
-		close(c)
+		for _, w := range results {
+			if w.Name != "" {
+				showWeather(w)
+			}
+		}
 		return
 	}
 
@@ -132,71 +159,80 @@ func main() {
 
 	if mode == "add" {
 		names := strings.Split(args[1], ",")
-		g := make(chan Geocoding, len(names))
-		addCities(names, countryISO, g)
+		if err := addCities(names, countryISO); err != nil {
+			fmt.Fprintf(os.Stderr, "Error adding cities: %s\n", err)
+		}
 		return
 	}
 	if mode == "remove" {
 		names := strings.Split(args[1], ",")
-		removeCities(names)
+		if err := removeCities(names, countryISO); err != nil {
+			fmt.Fprintf(os.Stderr, "Error removing cities: %s\n", err)
+		}
 		return
 	}
 }
 
-func getGeocoding(city string, countryISO string, g chan Geocoding) {
+func getGeocoding(city string, countryISO string, g chan geocodingResult) {
 	cityLocation, err := getGeocodingData(city, countryISO)
 	if err != nil {
 		fmt.Printf("Error getting geocoding data for city '%s': %s\n", city, err)
+		g <- geocodingResult{err: err}
+		return
 	}
-	g <- cityLocation
+	g <- geocodingResult{geocoding: cityLocation}
 }
 
 func getCities() []Geocoding {
 	data, err := os.ReadFile(configFilePath)
 	if err != nil {
-		fmt.Println("Error reading cities file:", err)
+		if !os.IsNotExist(err) {
+			fmt.Println("Error reading cities file:", err)
+		}
 		return nil
 	}
 
 	var cities []Geocoding
-	err = json.Unmarshal(data, &cities)
-	if err != nil {
+	if err = json.Unmarshal(data, &cities); err != nil {
 		fmt.Println("Error decoding cities data:", err)
 		return nil
 	}
 	return cities
 }
 
-func removeCities(names []string) {
+func removeCities(names []string, countryISO string) error {
+	fmt.Printf("Removing cities: %s\n", strings.Join(names, ", "))
+
 	data, err := os.ReadFile(configFilePath)
 	if err != nil {
-		fmt.Println("Error reading cities file:", err)
-		return
+		return fmt.Errorf("reading cities file: %w", err)
 	}
 
 	var oldCities []Geocoding
-	err = json.Unmarshal(data, &oldCities)
-	if err != nil {
-		fmt.Println("Error decoding cities data:", err)
-		return
+	if err = json.Unmarshal(data, &oldCities); err != nil {
+		return fmt.Errorf("decoding cities data: %w", err)
 	}
 
 	var newCities []Geocoding
 	for _, city := range oldCities {
-		if !slices.Contains(names, city.Name) {
+		nameMatch := slices.ContainsFunc(names, func(n string) bool {
+			return strings.EqualFold(city.Name, n)
+		})
+		countryMatch := countryISO == "" || strings.EqualFold(city.Country, countryISO)
+		if !(nameMatch && countryMatch) {
 			newCities = append(newCities, city)
 		}
-
 	}
+	fmt.Printf("Removing %d cities...\n", len(oldCities)-len(newCities))
 
 	data, err = json.MarshalIndent(newCities, "", "  ")
 	if err != nil {
-		fmt.Println("Error encoding cities data:", err)
-		return
+		return fmt.Errorf("encoding cities data: %w", err)
 	}
 	if err = os.WriteFile(configFilePath, data, 0644); err != nil {
-		fmt.Println("Error writing cities file:", err)
+		return fmt.Errorf("writing cities file: %w", err)
 	}
+	return nil
 }
 
 func removeAllCities() {
@@ -205,99 +241,104 @@ func removeAllCities() {
 	}
 }
 
-func addCities(names []string, countryISO string, g chan Geocoding) {
+func addCities(names []string, countryISO string) error {
 	data, err := os.ReadFile(configFilePath)
 	if err != nil && !os.IsNotExist(err) {
-		fmt.Println("Error reading cities file:", err)
-		return
+		return fmt.Errorf("reading cities file: %w", err)
 	}
 
 	var oldCities []Geocoding
 	if len(data) > 0 {
 		if err = json.Unmarshal(data, &oldCities); err != nil {
-			fmt.Println("Error decoding cities data:", err)
-			return
+			return fmt.Errorf("decoding cities data: %w", err)
 		}
-	}
-
-	var oldCitiesNames []string
-	for _, oldCity := range oldCities {
-		oldCitiesNames = append(oldCitiesNames, oldCity.Name)
 	}
 
 	var newNames []string
 	for _, name := range names {
-		if slices.Contains(oldCitiesNames, name) {
-			newNames = append(newNames, name)
-		} else {
+		alreadyExists := slices.ContainsFunc(oldCities, func(c Geocoding) bool {
+			return strings.EqualFold(c.Name, name) && (countryISO == "" || strings.EqualFold(c.Country, countryISO))
+		})
+		if !alreadyExists {
 			newNames = append(newNames, name)
 		}
 	}
 
+	if len(newNames) == 0 {
+		fmt.Println("All cities already in the list.")
+		return nil
+	}
+
 	fmt.Printf("Adding %d new cities...\n", len(newNames))
 
-	var newCities []Geocoding
+	g := make(chan geocodingResult, len(newNames))
 	for _, newCity := range newNames {
 		go getGeocoding(newCity, countryISO, g)
 	}
+
+	var newCities []Geocoding
 	for range len(newNames) {
-		city := <-g
-		newCities = append(newCities, city)
+		result := <-g
+		if result.err == nil {
+			newCities = append(newCities, result.geocoding)
+		}
+	}
+
+	if len(newCities) == 0 {
+		return nil
 	}
 
 	allCities := append(oldCities, newCities...)
-
 	data, err = json.MarshalIndent(allCities, "", "  ")
 	if err != nil {
-		fmt.Println("Error encoding cities data:", err)
-		return
+		return fmt.Errorf("encoding cities data: %w", err)
 	}
 	if err = os.WriteFile(configFilePath, data, 0644); err != nil {
-		fmt.Println("Error writing cities file:", err)
+		return fmt.Errorf("writing cities file: %w", err)
 	}
-}
-
-func getWeather(city Geocoding, c chan<- Weather) {
-	weather, err := getWeatherData(city)
-	if err != nil {
-		fmt.Printf("Error getting weather data for city '%s': %s\n", city.Name, err)
-	}
-	c <- weather
+	return nil
 }
 
 func getGeocodingData(city, countryISO string) (Geocoding, error) {
-	var geocoding Geocoding
+	query := city
+	if countryISO != "" {
+		query = city + "," + countryISO
+	}
 
-	url := fmt.Sprintf(geocodingURL, city, apiKey)
-	resp, err := http.Get(url)
+	url := fmt.Sprintf(geocodingURL, query, apiKey)
+	resp, err := httpClient.Get(url)
 	if err != nil {
-		return geocoding, errors.New("Error fetching geocoding data")
+		return Geocoding{}, fmt.Errorf("fetching geocoding data: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return geocoding, errors.New("Error fetching geocoding data: " + resp.Status)
+		return Geocoding{}, fmt.Errorf("fetching geocoding data: %s", resp.Status)
 	}
 
 	result, err := parseGeocodingResponse(resp.Body)
 	if err != nil {
-		return geocoding, errors.New("Error parsing geocoding response")
+		return Geocoding{}, fmt.Errorf("parsing geocoding response: %w", err)
 	}
 
 	if len(result) == 0 {
-		return geocoding, errors.New("No geocoding data found for the specified city")
+		return Geocoding{}, fmt.Errorf("no geocoding data found for city %q", city)
 	}
 	if len(result) == 1 {
+		if countryISO != "" && result[0].Country != countryISO {
+			return Geocoding{}, fmt.Errorf("no geocoding data found for city %q in country %q", city, countryISO)
+		}
 		return result[0], nil
 	}
 
+	var geocoding Geocoding
 	if countryISO != "" {
 		geocoding, err = getUniqueCityWithCountry(city, countryISO, result)
 	} else {
 		geocoding, err = getUniqueCity(city, result)
 	}
 	if err != nil {
-		return geocoding, errors.New("Error finding unique city in geocoding results")
+		return Geocoding{}, fmt.Errorf("finding unique city in geocoding results: %w", err)
 	}
 
 	return geocoding, nil
@@ -305,45 +346,45 @@ func getGeocodingData(city, countryISO string) (Geocoding, error) {
 
 func parseGeocodingResponse(body io.Reader) ([]Geocoding, error) {
 	var geocoding []Geocoding
-	err := json.NewDecoder(body).Decode(&geocoding)
-	if err != nil {
-		fmt.Println("Error decoding geocoding response:", err)
-		return geocoding, errors.New("Error decoding geocoding response")
+	if err := json.NewDecoder(body).Decode(&geocoding); err != nil {
+		return nil, fmt.Errorf("decoding geocoding response: %w", err)
 	}
-
 	return geocoding, nil
 }
 
 func getUniqueCity(name string, geocoding []Geocoding) (Geocoding, error) {
 	for _, g := range geocoding {
-		if g.Name == name {
+		if strings.EqualFold(g.Name, name) {
 			return g, nil
 		}
 	}
-	return Geocoding{}, errors.New("No unique city found with the specified name")
+	return Geocoding{}, fmt.Errorf("no unique city found with name %q", name)
 }
 
 func getUniqueCityWithCountry(name string, countryISO string, geocoding []Geocoding) (Geocoding, error) {
 	for _, g := range geocoding {
-		if g.Name == name && g.Country == countryISO {
+		if strings.EqualFold(g.Name, name) && strings.EqualFold(g.Country, countryISO) {
 			return g, nil
 		}
 	}
-	return Geocoding{}, errors.New("No unique city found with the specified name and country")
+	return Geocoding{}, fmt.Errorf("no unique city found with name %q and country %q", name, countryISO)
 }
 
-func getWeatherData(cityLocation Geocoding) (weather Weather, err error) {
+func getWeatherData(cityLocation Geocoding) (Weather, error) {
 	url := fmt.Sprintf(weatherURL, cityLocation.Lat, cityLocation.Lon, apiKey)
-	resp, err := http.Get(url)
+	resp, err := httpClient.Get(url)
 	if err != nil {
-		fmt.Println("Error fetching weather data:", err)
-		return
+		return Weather{}, fmt.Errorf("fetching weather data: %w", err)
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return Weather{}, fmt.Errorf("fetching weather data: %s", resp.Status)
+	}
+
 	result, err := parseWeatherResponse(resp.Body)
 	if err != nil {
-		fmt.Println("Error parsing weather response:", err)
-		return
+		return Weather{}, fmt.Errorf("parsing weather response: %w", err)
 	}
 
 	return result, nil
@@ -351,12 +392,9 @@ func getWeatherData(cityLocation Geocoding) (weather Weather, err error) {
 
 func parseWeatherResponse(body io.Reader) (Weather, error) {
 	var weather Weather
-	err := json.NewDecoder(body).Decode(&weather)
-	if err != nil {
-		fmt.Println("Error decoding weather response:", err)
-		return weather, errors.New("Error decoding weather response")
+	if err := json.NewDecoder(body).Decode(&weather); err != nil {
+		return Weather{}, fmt.Errorf("decoding weather response: %w", err)
 	}
-
 	return weather, nil
 }
 
